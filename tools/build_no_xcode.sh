@@ -83,7 +83,7 @@ build_kext() {
 
 echo "=== NVRMOpen.kext"
 for f in NVOGKMCore/libnv_kernel.a NVOGKMCore/libnv_modeset_kernel.a; do [ -f "$B/$f" ] || { echo "missing $B/$f"; exit 1; }; done
-SRCS=("$PROJ"/src/kernel-darwin/nvrm-os/src/{nvrm_os_interface,nvrm_nv_interface,nvrm_nvkms_os,nvrm_libspdm_stub,NVRMOpenService,NVDisplayFramebuffer,nvrm_kpi_exports,nvrm_rmapi_client}.cpp)
+SRCS=("$PROJ"/src/kernel-darwin/nvrm-os/src/*.cpp)
 LINKLIBS=("$B/NVOGKMCore/libnv_kernel.a" "$B/NVOGKMCore/libnv_modeset_kernel.a")
 O="$OGKM"
 build_kext NVRMOpen "$PROJ/src/kernel-darwin/nvrm-os/src" \
@@ -97,10 +97,10 @@ mkdir -p "$B/NVRMOpen/NVRMOpen.kext/Contents/Resources"
 if ls "$PROJ"/firmware/*.bin >/dev/null 2>&1; then cp -f "$PROJ"/firmware/*.bin "$B/NVRMOpen/NVRMOpen.kext/Contents/Resources/"; else echo "WARNING: no GSP firmware in $PROJ/firmware"; fi
 
 echo "=== NVGeForce.kext"
-SRCS=("$PROJ"/src/kernel-darwin/nvgeforce/src/{NVAccelerator,NVCommandQueue,NVEventMachine,NVDisplayAndMemory}.cpp)
+SRCS=("$PROJ"/src/kernel-darwin/nvgeforce/src/*.cpp)
 LINKLIBS=()
 build_kext NVGeForce "$PROJ/src/kernel-darwin/nvgeforce/src" \
-  -I"$PROJ/src/kernel-darwin/nvgeforce/include" -I"$PROJ/src/kernel-darwin/nvrm-os/include" \
+  -I"$PROJ/src/kernel-darwin/nvgeforce/include" -I"$PROJ/src/kernel-darwin/nvrm-os/include" -I"$MESA/src/nouveau/headers" \
   -DMODULE_VERSION=$VER -DPRODUCT_NAME=NVGeForce
 
 echo "=== libnvair2nak.dylib"
@@ -115,7 +115,7 @@ DEFS=(-DNDEBUG=1 -DHAVE_PTHREAD=1 -DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DHAVE_FUNC_ATT
 UFLAGS=(-arch x86_64 -mmacosx-version-min=$MINOS -isysroot "$SDKROOT" -O3 -funroll-loops -fvisibility=default -g "${DEFS[@]}")
 A2N="$PROJ/src/userspace/nvair2nir"
 OUT="$B/NVAir2Nak"; rm -rf "$OUT"; mkdir -p "$OUT/obj"
-SRCS=("$A2N"/src/{air_metallib,air_bitcode,air_metadata,air_to_nir,air_cfg_structurize,air_provenance,air_lower_graphics,air_lower_texture,air_lower_compute,nvair_nak_pipeline,nvair_nir_opts,nvair_builtins,nvair_preflight,nvair_cache}.cpp)
+SRCS=("$A2N"/src/*.cpp)
 compile_all "$OUT/obj" "${UFLAGS[@]}" -std=gnu++20 -stdlib=libc++ -I"$A2N/include" -I"$A2N/src" \
   -march=haswell -Wno-gnu-anonymous-struct -Wno-nested-anon-types \
   -isystem "$NAK/gen" -isystem "$NAK/gen/util" -isystem "$NAK/gen/util/format" -isystem "$NAK/gen/compiler" \
@@ -137,9 +137,9 @@ MFLAGS=("${UFLAGS[@]}" -fvisibility=hidden -fobjc-arc -fobjc-weak -march=haswell
   -isystem "$NAK/gen" -isystem "$NAK/gen/util" -isystem "$NAK/gen/util/format" -isystem "$NAK/gen/nouveau/headers"
   -isystem "$NAK/gen/nouveau/nil" -isystem "$MESA/include" -isystem "$MESA/src" -isystem "$MESA/src/util"
   -isystem "$MESA/src/nouveau/headers" -isystem "$MESA/src/nouveau/headers/nvidia/classes")
-SRCS=("$M"/src/{nvmtl_formats,nvmtl_descriptors,nvmtl_hw_encoder}.c)
+SRCS=("$M"/src/*.c)
 compile_all "$B/NVMTLDriver/obj" "${MFLAGS[@]}" -std=gnu11 -- "${SRCS[@]}"
-SRCS=("$M"/src/{NVMTLDevice,NVMTLResources,NVMTLPipeline,NVMTLCommandQueue,NVMTLEncoders}.mm)
+SRCS=("$M"/src/*.mm)
 compile_all "$B/NVMTLDriver/obj" "${MFLAGS[@]}" -std=gnu++20 -stdlib=libc++ -Wno-nullability-completeness -- "${SRCS[@]}"
 UNDEF=()
 for c in MTLIOAccelDevice MTLIOAccelCommandQueue MTLIOAccelCommandBuffer MTLIOAccelBuffer MTLIOAccelTexture \
