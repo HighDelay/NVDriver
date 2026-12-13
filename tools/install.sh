@@ -8,6 +8,23 @@ BUNDLE=NVMTLDriver.bundle
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 die() { echo "error: $*" >&2; exit 1; }
+AUXKC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
+create_aux() {
+  kmutil create -z -n aux -a x86_64 -V release --allow-missing-kdk \
+    -B /System/Library/KernelCollections/BootKernelExtensions.kc \
+    -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
+    -A "$AUXKC" -r "$EXT" -r /Library/Apple/System/Library/Extensions
+}
+has_kexts() {
+  local out; out=$(kmutil inspect -B "$AUXKC" 2>/dev/null)
+  grep -q com.lzhoang2801.NVRMOpen <<<"$out" && grep -q com.lzhoang2801.NVGeForce <<<"$out"
+}
+load_kexts() {
+  if create_aux && has_kexts; then return 0; fi
+  echo "kmutil create -z failed; loading kexts (approve in System Settings -> Privacy & Security if prompted)..."
+  kmutil load -p "$EXT/NVRMOpen.kext" -p "$EXT/NVGeForce.kext" ||
+    die "kmutil load failed. Approve the extensions in System Settings -> Privacy & Security, then reboot"
+}
 [ "$(id -u)" -eq 0 ] || die "run with sudo"
 [ "$(uname -s)" = Darwin ] || die "macOS only"
 
@@ -48,17 +65,13 @@ install)
   chmod -R 755        "$EXT/NVRMOpen.kext" "$EXT/NVGeForce.kext" "$GPU/$BUNDLE"
   xattr -cr           "$EXT/NVRMOpen.kext" "$EXT/NVGeForce.kext" "$GPU/$BUNDLE"
 
-  echo "loading kexts (approve in System Settings -> Privacy & Security if prompted)..."
-  if ! kmutil load -p "$EXT/NVRMOpen.kext" -p "$EXT/NVGeForce.kext"; then
-    echo "kmutil load failed. If extensions are pending approval, approve them and run: sudo kmutil rebuild" >&2
-    exit 1
-  fi
+  load_kexts
   echo "installed. Reboot to finish."
   ;;
 
 uninstall)
-  rm -rf "$EXT/NVRMOpen.kext" "$EXT/NVGeForce.kext" "$GPU/$BUNDLE"
-  kmutil rebuild
+  rm -rf "$EXT/NVRMOpen.kext" "$EXT/NVGeForce.kext" "$GPU/$BUNDLE" "$GPU/NVVADriver.bundle"
+  create_aux || die "could not rebuild the auxiliary kernel collection (SIP filesystem protection on?); boot with -nvrmoff to keep the driver from loading"
   echo "removed. Reboot to finish."
   ;;
 
@@ -68,7 +81,7 @@ restore)
   for k in "${KEXTS[@]}"; do [ -d "$BK/$k" ] && ditto "$BK/$k" "$EXT/$k"; done
   [ -d "$BK/$BUNDLE" ] && { mkdir -p "$GPU"; ditto "$BK/$BUNDLE" "$GPU/$BUNDLE"; }
   chown -R root:wheel "$EXT"/NVRMOpen.kext "$EXT"/NVGeForce.kext "$GPU/$BUNDLE" 2>/dev/null || true
-  kmutil rebuild
+  if [ -d "$EXT/NVRMOpen.kext" ]; then load_kexts; else create_aux || die "could not rebuild the auxiliary kernel collection"; fi
   echo "restored from $BK. Reboot to finish."
   ;;
 
