@@ -17,6 +17,7 @@
 #include "NVGeForce/NVCommandQueue.hpp"
 #include "NVGeForce/NVEventMachine.hpp"
 #include "NVGeForce/NVDisplayAndMemory.hpp"
+#include "NVGeForce/NVVideoContext.hpp"
 
 OSDefineMetaClassAndStructors(NVStatistics, IOAccelStatistics2);
 
@@ -621,8 +622,12 @@ bool NVAccelerator::start(IOService *provider) {
     (void)initPagingStageRing();
     setPtimerActive(true);
 
+    if (nvrm_kpi_register_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this) != kIOReturnSuccess) {
+        NVGFX_LOG("Failed to register RM completion callback");
+        _gpuInfo.nvdecEngineCount = 0;
+        _gpuInfo.nvencEngineCount = 0;
+    }
     applyAcceleratorProperties();
-    nvrm_kpi_register_event_cb(_rmAdapter, &NVAccelerator::rmCompletionCallback, this);
     nvrm_kpi_register_pm_hooks(
         _rmAdapter, &NVAccelerator::pmPreSuspendCallback, &NVAccelerator::pmPostResumeCallback, this);
     syncDisplayConnectedMask(this, _rmAdapter, &_gpuInfo.displayConnectedMask, _statusPage, true);
@@ -630,17 +635,6 @@ bool NVAccelerator::start(IOService *provider) {
     enableAccelerator();
     // IOGraphicsAccelerator2::start() leaves service registration to the concrete subclass.
     registerService();
-
-#ifdef DEBUG
-    NVGFX_LOG("Started NVAccelerator for %s (SM%u, 3D=0x%04X, Comp=0x%04X, Copy=0x%04X, GPFIFO=0x%04X, stampVA=0x%llx)",
-              _gpuInfo.chipName,
-              _gpuInfo.smVersion,
-              _gpuInfo.classes.clsEng3D,
-              _gpuInfo.classes.clsCompute,
-              _gpuInfo.classes.clsCopy,
-              _gpuInfo.classes.clsGpfifo,
-              _stampGpuVa);
-#endif
     return true;
 }
 
@@ -3229,6 +3223,39 @@ void NVAccelerator::updateDisplayProperties() {
     }
 }
 
+static void publishPcieSlot(NVAccelerator *accel, IOPCIDevice *device) {
+    constexpr auto key = "AAPL,slot-name";
+    if (accel->getProperty(key) ||
+        device->getProperty(key, gIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents))
+        return;
+
+    // Use only the port directly above this endpoint. An upstream switch can occupy a different slot.
+    IOService *bridge = device->getProvider();
+    if (!bridge || !bridge->metaCast("IOPCI2PCIBridge"))
+        return;
+    auto *port = OSDynamicCast(IOPCIDevice, bridge->getProvider());
+    if (!port)
+        return;
+    auto readNumber = [port](const char *name) {
+        OSObject *value = port->copyProperty(name);
+        auto *number = OSDynamicCast(OSNumber, value);
+        const uint32_t result = number ? number->unsigned32BitValue() : 0U;
+        OSSafeReleaseNULL(value);
+        return result;
+    };
+    const uint32_t caps = readNumber(kIOPCIExpressCapabilitiesKey);
+    const uint32_t type = (caps >> 4) & 0xf;
+    if ((type != 4 && type != 6) || !(caps & (1U << 8)) || !(readNumber(kIOPCIExpressSlotStatusKey) & (1U << 6)))
+        return;
+    const uint32_t slot = readNumber(kIOPCIExpressSlotCapabilitiesKey) >> 19;
+    if (slot) {
+        char name[sizeof("Slot-8191")];
+        const int length = snprintf(name, sizeof(name), "Slot-%u", slot);
+        if (length > 0 && static_cast<size_t>(length) < sizeof(name))
+            accel->setProperty(key, name, static_cast<unsigned>(length + 1));
+    }
+}
+
 void NVAccelerator::applyAcceleratorProperties() {
     setProperty("NVChipName", _gpuInfo.chipName);
     setProperty("VRAM,totalMB", static_cast<uint64_t>(_gpuInfo.vramSizeBytes >> 20), 32);
@@ -3251,7 +3278,18 @@ void NVAccelerator::applyAcceleratorProperties() {
     setProperty("NVClassEng3D", static_cast<uint64_t>(_gpuInfo.classes.clsEng3D), 32);
     setProperty("NVClassCompute", static_cast<uint64_t>(_gpuInfo.classes.clsCompute), 32);
     setProperty("NVClassCopy", static_cast<uint64_t>(_gpuInfo.classes.clsCopy), 32);
+    if (_gpuInfo.nvdecEngineCount) {
+        setProperty("NVClassNvdec", static_cast<uint64_t>(_gpuInfo.classes.clsNvdec), 32);
+        setProperty("NVNvdecEngineCount", static_cast<uint64_t>(_gpuInfo.nvdecEngineCount), 32);
+        if (_gpuInfo.classes.clsNvdec && _gpuInfo.classes.clsCopy) {
+            // AppleGVA selects NVIDIA's VP4 compatibility route before querying the driver's codec list.
+            setProperty("IOVARendererID", 0x1040008ULL, 32);
+            setProperty("IODVDBundleName", "NVVADriver");
+            setProperty("IOGVACodec", "NVDEC");
+        }
+    }
     if (_pciDevice != nullptr) {
+        publishPcieSlot(this, _pciDevice);
         if (OSNumber *tpcNum = OSDynamicCast(OSNumber, _pciDevice->getProperty("NVTPCCount"))) {
             setProperty("NVTPCCount", tpcNum);
         }

@@ -34,7 +34,6 @@ extern NvBool NV_API_CALL os_is_administrator(void);
 #include <class/cl0073.h>
 #include <class/cl0080.h>
 #include <class/cl2080.h>
-#include <class/cl2080_notification.h>
 #include <class/cl402c.h>
 #include <class/cl50a0.h>
 #include <class/cl9010.h>
@@ -696,6 +695,8 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
     const NvHandle hSubDevice = adapter->rmSubDevice;
 
     // Refine GPU class table from the live hardware class list returned by GSP-RM.
+    adapter->info.classes.clsNvdec = 0;
+    adapter->info.classes.clsNvenc = 0;
     NV0080_CTRL_GPU_GET_CLASSLIST_PARAMS clsQuery {};
     if (rmControl(hClient, hDevice, NV0080_CTRL_CMD_GPU_GET_CLASSLIST, &clsQuery, sizeof(clsQuery)) == NV_OK &&
         clsQuery.numClasses > 0 &&
@@ -745,7 +746,6 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
                     0xC5B5U,
                 };
                 static const NvU32 kNvdecCandidates[] {
-                    0xD2B0U,
                     0xD1B0U,
                     0xCFB0U,
                     0xCEB0U,
@@ -762,6 +762,7 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
                     0xC9B7U,
                     0xC7B7U,
                     0xC4B7U,
+                    0xB4B7U,
                 };
 
                 const NvU32 gpCls = selectFirstSupported(
@@ -794,16 +795,10 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
                 if (copyCls != 0) {
                     adapter->info.classes.clsCopy = copyCls;
                 }
-                const NvU32 nvdecCls = selectFirstSupported(
+                adapter->info.classes.clsNvdec = selectFirstSupported(
                     clsBuf, clsQuery.numClasses, kNvdecCandidates, sizeof(kNvdecCandidates) / sizeof(NvU32));
-                if (nvdecCls != 0) {
-                    adapter->info.classes.clsNvdec = nvdecCls;
-                }
-                const NvU32 nvencCls = selectFirstSupported(
+                adapter->info.classes.clsNvenc = selectFirstSupported(
                     clsBuf, clsQuery.numClasses, kNvencCandidates, sizeof(kNvencCandidates) / sizeof(NvU32));
-                if (nvencCls != 0) {
-                    adapter->info.classes.clsNvenc = nvencCls;
-                }
             }
             IOFree(clsBuf, sizeof(NvU32) * clsQuery.numClasses);
         }
@@ -813,6 +808,8 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
     adapter->copyEngineCount = 0;
     adapter->asyncCopyEngineCount = 0;
     adapter->grEngineCount = 0;
+    adapter->info.nvdecEngineCount = 0;
+    adapter->info.nvencEngineCount = 0;
     adapter->info.asyncComputeSupported = 0;
     auto *engParams = static_cast<NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS *>(
         IOMallocZero(sizeof(NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS)));
@@ -836,6 +833,14 @@ static __attribute__((noinline)) void rmClientProbeDeviceCaps(NVRMOpenAdapter *a
                     }
                 } else if (NV2080_ENGINE_TYPE_IS_GR(eng) && adapter->grEngineCount < kNVRMMaxGrEngines) {
                     adapter->grEngines[adapter->grEngineCount++] = eng;
+                } else if (NV2080_ENGINE_TYPE_IS_NVDEC(eng) &&
+                           adapter->info.classes.clsNvdec &&
+                           adapter->info.nvdecEngineCount < NV2080_ENGINE_TYPE_NVDEC_SIZE) {
+                    adapter->nvdecEngines[adapter->info.nvdecEngineCount++] = eng;
+                } else if (NV2080_ENGINE_TYPE_IS_NVENC(eng) &&
+                           adapter->info.classes.clsNvenc &&
+                           adapter->info.nvencEngineCount < NV2080_ENGINE_TYPE_NVENC_SIZE) {
+                    adapter->nvencEngines[adapter->info.nvencEngineCount++] = eng;
                 }
             }
         }
@@ -978,6 +983,7 @@ static __attribute__((noinline)) void rmClientInitAuxObjects(NVRMOpenAdapter *ad
     const NvHandle hDevice = adapter->rmDevice;
     const NvHandle hSubDevice = adapter->rmSubDevice;
 
+    bool fifoEventsEnabled = false;
     const NvHandle hNonStall = rmAllocHandle(adapter);
     auto *cb = static_cast<NVOS10_EVENT_KERNEL_CALLBACK_EX *>(IOMallocZero(sizeof(NVOS10_EVENT_KERNEL_CALLBACK_EX)));
     if (cb != nullptr) {
@@ -998,10 +1004,19 @@ static __attribute__((noinline)) void rmClientInitAuxObjects(NVRMOpenAdapter *ad
             NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS notif {};
             notif.event = NV2080_NOTIFIERS_FIFO_EVENT_MTHD;
             notif.action = NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_REPEAT;
-            rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, &notif, sizeof(notif));
+            fifoEventsEnabled =
+                rmControl(hClient, hSubDevice, NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION, &notif, sizeof(notif)) == NV_OK;
         } else {
             IOFree(cb, sizeof(NVOS10_EVENT_KERNEL_CALLBACK_EX));
         }
+    }
+
+    // Decoding also requires a dedicated copy engine to write the IOSurface.
+    if (!fifoEventsEnabled || !adapter->asyncCopyEngineCount || !adapter->info.classes.clsCopy) {
+        adapter->info.nvdecEngineCount = 0;
+    }
+    if (!fifoEventsEnabled) {
+        adapter->info.nvencEngineCount = 0;
     }
 
     const NvHandle hRcErr = rmAllocHandle(adapter);
@@ -1952,15 +1967,25 @@ static NvU32 translateEngineType(NVRMOpenAdapter *adapter, uint32_t engineType) 
         return adapter->asyncCopyEngines[idx % adapter->asyncCopyEngineCount];
     }
     case NVRM_ENGINE_NVDEC:
-        return NV2080_ENGINE_TYPE_NVDEC0;
+        if (!adapter->info.nvdecEngineCount) {
+            return NV2080_ENGINE_TYPE_NULL;
+        }
+        return adapter->nvdecEngines[__atomic_fetch_add(&adapter->nvdecEngineCursor, 1U, __ATOMIC_RELAXED) %
+                                     adapter->info.nvdecEngineCount];
     case NVRM_ENGINE_NVENC:
-        return NV2080_ENGINE_TYPE_NVENC0;
+        if (!adapter->info.nvencEngineCount) {
+            return NV2080_ENGINE_TYPE_NULL;
+        }
+        return adapter->nvencEngines[__atomic_fetch_add(&adapter->nvencEngineCursor, 1U, __ATOMIC_RELAXED) %
+                                     adapter->info.nvencEngineCount];
     case NVRM_ENGINE_ASYNC_COMPUTE: {
         const uint32_t idx = __atomic_fetch_add(&adapter->asyncComputeGrCursor, 1U, __ATOMIC_RELAXED);
         return adapter->grEngines[1U + (idx % (adapter->grEngineCount - 1U))];
     }
-    default:
+    case NVRM_ENGINE_GR:
         return NV2080_ENGINE_TYPE_GR0;
+    default:
+        return NV2080_ENGINE_TYPE_NULL;
     }
 }
 
@@ -2130,6 +2155,16 @@ static IOReturn bindChannelHwObjects(NVRMOpenAdapter *adapter, NVRMChannelHandle
                 ceParams.engineType = dedicated ? ch->nvEngine : adapter->copyEngines[c];
                 engSt = rmAllocObj(hClient, ch->hChannel, hEng, engClasses[i], &ceParams, sizeof(ceParams));
             }
+        } else if (ch->engineType == NVRM_ENGINE_NVDEC) {
+            NV_BSP_ALLOCATION_PARAMETERS params {};
+            params.size = sizeof(params);
+            params.engineInstance = NV2080_ENGINE_TYPE_NVDEC_IDX(ch->nvEngine);
+            engSt = rmAllocObj(hClient, ch->hChannel, hEng, engClasses[i], &params, sizeof(params));
+        } else if (ch->engineType == NVRM_ENGINE_NVENC) {
+            NV_MSENC_ALLOCATION_PARAMETERS params {};
+            params.size = sizeof(params);
+            params.engineInstance = NV2080_ENGINE_TYPE_NVENC_IDX(ch->nvEngine);
+            engSt = rmAllocObj(hClient, ch->hChannel, hEng, engClasses[i], &params, sizeof(params));
         } else {
             engSt = rmAllocObj(hClient, ch->hChannel, hEng, engClasses[i], nullptr, 0);
         }
@@ -2171,6 +2206,10 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     if (params->engineType > NVRM_ENGINE_ASYNC_COMPUTE || entries < 64U || (entries & (entries - 1U)) != 0U) {
         return kIOReturnBadArgument;
     }
+    const NvU32 nvEngine = translateEngineType(adapter, params->engineType);
+    if (nvEngine == NV2080_ENGINE_TYPE_NULL) {
+        return kIOReturnUnsupported;
+    }
     const uint64_t gpfifoBytes = ((static_cast<uint64_t>(entries) * 8ULL) + 4095ULL) & ~4095ULL;
     const uint64_t totalPbBytes = gpfifoBytes + kChannelPushbufBytes;
 
@@ -2191,6 +2230,7 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     ch->hVirtCtx = hVirtCtx;
     ch->hVaspace = hVaspace;
     ch->engineType = params->engineType;
+    ch->nvEngine = nvEngine;
     ch->priorityLevel = NVRM_CHANNEL_PRIORITY_MEDIUM;
 
     ch->hErrorMem = rmAllocHandle(adapter);
@@ -2317,7 +2357,6 @@ IOReturn rmChannelAlloc(NVRMOpenAdapter *adapter,
     memset(userdCpu, 0, sizeof(Nvc46fControl));
     ch->userdCpuAddr = static_cast<volatile uint32_t *>(userdCpu);
 
-    ch->nvEngine = translateEngineType(adapter, params->engineType);
     const IOReturn bindRc = bindChannelHwObjects(adapter, ch);
     if (bindRc != kIOReturnSuccess) {
         rmChannelFree(adapter, ch);

@@ -34,6 +34,11 @@ public:
     uint32_t getElementWidth() const;
     uint32_t getElementHeight() const;
     size_t getAllocSize() const;
+    size_t getClientAlignedOffset() const;
+    size_t getPlaneSize(unsigned int plane) const;
+    size_t getPlaneWidth(unsigned int plane) const;
+    size_t getPlaneHeight(unsigned int plane) const;
+    size_t getPlaneBytesPerElement(unsigned int plane) const;
     size_t getPlaneBytesPerRow(unsigned int plane) const;
     size_t getPlaneOffset(unsigned int plane) const;
     bool isSysMemOnly() const;

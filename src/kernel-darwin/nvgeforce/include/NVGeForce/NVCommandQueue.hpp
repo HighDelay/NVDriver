@@ -18,6 +18,9 @@ class NVAccelerator;
 class NVChannel;
 class NVCommandQueue;
 
+void nvMergeResourceEventsIntoBarrier(
+    NVChannel *channel, IOAccelResource2 *res, IOAccelEvent *merged, bool isWrite, uint32_t depth = 0);
+
 // Vendor-private IOAccelKernelCommand types start at 0x10000.
 static constexpr uint32_t kNVKernelCmdGpfifoSubmit = 0x00010000U;
 static constexpr uint32_t kNVKernelCmdStampRelease = 0x00010001U;

@@ -541,8 +541,6 @@ bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
         cls.clsEng3D = 0xC597;
         cls.clsCompute = 0xC5C0;
         cls.clsCopy = 0xC5B5;
-        cls.clsNvdec = 0xC4B0;
-        cls.clsNvenc = 0xC4B7;
         cls.clsDisplay = 0xC570;
         familyStr = "Turing";
         break;
@@ -555,8 +553,6 @@ bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
         cls.clsEng3D = (implField == 0) ? 0xC697 : 0xC797;
         cls.clsCompute = (implField == 0) ? 0xC6C0 : 0xC7C0;
         cls.clsCopy = (implField == 0) ? 0xC6B5 : 0xC7B5;
-        cls.clsNvdec = (implField == 0) ? 0xC6B0 : 0xC7B0;
-        cls.clsNvenc = (implField == 0) ? 0xC4B7 : 0xC7B7;
         cls.clsDisplay = 0xC670;
         familyStr = "Ampere";
         break;
@@ -569,8 +565,6 @@ bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
         cls.clsEng3D = 0xC997;
         cls.clsCompute = 0xC9C0;
         cls.clsCopy = 0xC7B5;
-        cls.clsNvdec = 0xC9B0;
-        cls.clsNvenc = 0xC9B7;
         cls.clsDisplay = 0xC770;
         familyStr = "Ada Lovelace";
         break;
@@ -583,8 +577,6 @@ bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
         cls.clsEng3D = 0xCD97;
         cls.clsCompute = 0xCDC0;
         cls.clsCopy = 0xC9B5;
-        cls.clsNvdec = 0xCDB0;
-        cls.clsNvenc = 0xCEB7;
         cls.clsDisplay = 0xCB70;
         familyStr = "Blackwell";
         break;
@@ -597,8 +589,6 @@ bool classifyTuringThroughBlackwell(uint32_t pmcBoot0,
         cls.clsEng3D = 0xCE97;
         cls.clsCompute = 0xCEC0;
         cls.clsCopy = 0xCAB5;
-        cls.clsNvdec = 0xCFB0;
-        cls.clsNvenc = 0xCFB7;
         cls.clsDisplay = 0xCB70;
         familyStr = "Blackwell";
         break;
@@ -1061,7 +1051,6 @@ static IOPMPowerState kNVRMOpenPowerStates[2] {
 IOService *NVRMOpen::probe(IOService *provider, SInt32 *score) {
     int disableFlag = 0;
     if (PE_parse_boot_argn("-nvrmoff", &disableFlag, sizeof(disableFlag))) {
-        NVRM_LOG("Disabled by -nvrmoff boot-arg");
         return nullptr;
     }
 

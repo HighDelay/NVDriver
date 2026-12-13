@@ -4436,22 +4436,3 @@ bool NVMemoryMap::redirect(IOAccelMemory *newMem) {
     }
     return true;
 }
-
-OSDefineMetaClassAndStructors(NVVideoContext, super);
-
-NVVideoContext *NVVideoContext::withAccelerator(NVAccelerator *accel) {
-    if (accel == nullptr) {
-        return nullptr;
-    }
-    auto *vc = OSTypeAlloc(NVVideoContext);
-    if (vc == nullptr) {
-        return nullptr;
-    }
-    vc->_accel = accel;
-    return vc;
-}
-
-void NVVideoContext::free() {
-    _accel = nullptr;
-    super::free();
-}

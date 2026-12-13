@@ -9,6 +9,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
+#ifdef DEBUG
+#include <pexpert/pexpert.h>
+#endif
 
 #include "NVGeForce/NVCommandQueue.hpp"
 #include "NVGeForce/NVAccelerator.hpp"
@@ -937,9 +940,13 @@ IOReturn NVChannel::emitPrologueAndBarrierLocked(const vendevtBarrierRec *barrie
                 pb[n++] = cls.clsCompute;
             }
         }
-        if (cls.clsCopy != 0) {
+        // Dedicated media channels have a single engine object and no copy engine.
+        const uint32_t subch4 = _engineType == NVRM_ENGINE_NVDEC   ? cls.clsNvdec
+                                : _engineType == NVRM_ENGINE_NVENC ? cls.clsNvenc
+                                                                   : cls.clsCopy;
+        if (subch4 != 0) {
             pb[n++] = makeIncMethodHeader(4, kHostMethodSetObject, 1);
-            pb[n++] = cls.clsCopy;
+            pb[n++] = subch4;
         }
     }
 
@@ -2378,7 +2385,8 @@ void NVChannel::restart() {
     }
     IOLockLock(_ringLock);
 #ifdef DEBUG
-    {
+    int debug = 0;
+    if (PE_parse_boot_argn("-nvrmdbg", &debug, sizeof(debug))) {
         const uint32_t preHwGet = (_chanInfo.userdCpuAddr != nullptr) ? _chanInfo.userdCpuAddr[0x22] : 0xDEADU;
         const uint32_t preHwPut = (_chanInfo.userdCpuAddr != nullptr) ? _chanInfo.userdCpuAddr[0x23] : 0xDEADU;
         const uint32_t liveTok = (_chanInfo.workSubmitTokenNotif != nullptr) ? *_chanInfo.workSubmitTokenNotif : 0U;
@@ -2943,8 +2951,8 @@ IOAccelSegmentResourceList *NVCommandQueue::parseSegmentList(IOAccelShared2 *sha
     return resList;
 }
 
-static void mergeResourceEventsIntoBarrier(
-    NVChannel *channel, IOAccelResource2 *res, IOAccelEvent *merged, bool isWrite, uint32_t depth = 0) {
+void nvMergeResourceEventsIntoBarrier(
+    NVChannel *channel, IOAccelResource2 *res, IOAccelEvent *merged, bool isWrite, uint32_t depth) {
     if (channel == nullptr || res == nullptr || merged == nullptr || depth > 2U) {
         return;
     }
@@ -2990,17 +2998,17 @@ static void mergeResourceEventsIntoBarrier(
     } else if (resType == 0x82U) {
         auto *backing = *reinterpret_cast<IOAccelResource2 *const *>(raw + 0xe0);
         if (backing != nullptr && backing != res) {
-            mergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
+            nvMergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
         }
     } else if (resType == 0x04U) {
         auto *backing = *reinterpret_cast<IOAccelResource2 *const *>(raw + 0xe8);
         if (backing != nullptr && backing != res) {
-            mergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
+            nvMergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
         }
     } else if (resType == 0x01U) {
         auto *backing = *reinterpret_cast<IOAccelResource2 *const *>(raw + 0xf8);
         if (backing != nullptr && backing != res) {
-            mergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
+            nvMergeResourceEventsIntoBarrier(channel, backing, merged, isWrite, depth + 1U);
         }
     }
 }
@@ -3107,7 +3115,7 @@ void NVCommandQueue::processSegmentKernelCommands(IOAccelSegmentResourceList *re
                     if (resources[i] != nullptr) {
                         const bool isWrite = (nvResList != nullptr) ? nvResList->isResourceWrite(i) : true;
                         if (em != nullptr) {
-                            mergeResourceEventsIntoBarrier(activeCh, resources[i], &_pendingBarrierEvent, isWrite);
+                            nvMergeResourceEventsIntoBarrier(activeCh, resources[i], &_pendingBarrierEvent, isWrite);
                         }
                         resources[i]->addToChannel(activeCh, isWrite ? 1U : 0U);
                         IOAccelResource2 *storageRes = NVResource::resolveStorageResource(resources[i]);
@@ -3391,7 +3399,7 @@ void NVCommandQueue::processSegmentKernelCommand(IOAccelSegmentResourceList *res
                         em->mergeEvent(reinterpret_cast<IOAccelEvent *>(raw + 0x668), &waitEv);
                     }
                     if (em != nullptr) {
-                        mergeResourceEventsIntoBarrier(
+                        nvMergeResourceEventsIntoBarrier(
                             _accel->getPagingChannel() ? _accel->getPagingChannel() : activeCh, nvRes, &waitEv, true);
                     }
                     if (nvRes->syncResourceAsync(pkt->op,

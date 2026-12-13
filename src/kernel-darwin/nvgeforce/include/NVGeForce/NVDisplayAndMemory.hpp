@@ -536,16 +536,4 @@ public:
     virtual bool redirect(IOAccelMemory *newMem) APPLE_KEXT_OVERRIDE;
 };
 
-class NVVideoContext : public IOAccelVideoContext2 {
-    OSDeclareDefaultStructors(NVVideoContext);
-    typedef IOAccelVideoContext2 super;
-
-private:
-    NVAccelerator *_accel = nullptr;
-
-public:
-    static NVVideoContext *withAccelerator(NVAccelerator *accel);
-    virtual void free() APPLE_KEXT_OVERRIDE;
-};
-
 #endif

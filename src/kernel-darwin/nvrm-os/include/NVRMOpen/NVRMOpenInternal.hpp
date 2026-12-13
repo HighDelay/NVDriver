@@ -30,6 +30,7 @@ enum UvmPmaGpuMemoryType_tag : int;
 extern "C" {
 #include <nv.h>
 #include <nv_common_utils.h>
+#include <class/cl2080_notification.h>
 #include <nvkms.h>
 #include <nvkms-kapi.h>
 #pragma clang diagnostic push
@@ -444,6 +445,10 @@ struct NVRMOpenAdapter {
     uint32_t grEngines[kNVRMMaxGrEngines];
     uint32_t grEngineCount;
     volatile uint32_t asyncComputeGrCursor;
+    uint32_t nvdecEngines[NV2080_ENGINE_TYPE_NVDEC_SIZE];
+    uint32_t nvencEngines[NV2080_ENGINE_TYPE_NVENC_SIZE];
+    uint32_t nvdecEngineCursor;
+    uint32_t nvencEngineCursor;
     uint32_t tpcCount;
     volatile uint32_t fifoNotifySeq;
     volatile uint64_t bar1WcAllocatedBytes;

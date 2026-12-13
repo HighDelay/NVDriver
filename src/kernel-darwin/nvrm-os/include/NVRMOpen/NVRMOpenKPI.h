@@ -74,7 +74,8 @@ typedef struct NVRMGpuInfo {
     uint64_t bar1WcBudgetBytes;
     uint8_t compressionSupported;
     uint8_t asyncComputeSupported;
-    uint8_t reservedCaps[2];
+    uint8_t nvdecEngineCount;
+    uint8_t nvencEngineCount;
     NVRMGpuClassTable classes;
     char chipName[64];
 } NVRMGpuInfo;

@@ -1025,7 +1025,10 @@ public:
     virtual bool shouldHardwareCommandNooped() APPLE_KEXT_OVERRIDE;
     virtual void orphanClientMappings(OSSet *) APPLE_KEXT_OVERRIDE;
 
-    virtual IOReturn contextStart();
+    bool lookupResource(unsigned int, void **) const;
+    void setContextError(unsigned int);
+
+    virtual bool contextStart();
     virtual void contextStop();
     virtual void getDataBufferLimits();
     virtual void context_finish();
@@ -1085,7 +1088,7 @@ class IOAccelVideoContext2 : public IOAccelContext2 {
     OSDeclareDefaultStructors(IOAccelVideoContext2);
 
 public:
-    virtual IOReturn contextStart() APPLE_KEXT_OVERRIDE;
+    virtual bool contextStart() APPLE_KEXT_OVERRIDE;
     virtual void contextStop() APPLE_KEXT_OVERRIDE;
     virtual void processSidebandToken(IOAccelCommandStreamInfo &) APPLE_KEXT_OVERRIDE;
     virtual void discardSidebandToken(IOAccelCommandStreamInfo &) APPLE_KEXT_OVERRIDE;
