@@ -667,6 +667,16 @@ static uint64_t bar1WriteCombineBudget(uint64_t pciBytes, bool limitsKnown, uint
     if (pciBytes < (128ULL << 20)) {
         return 0;
     }
+    if (pciBytes >= (1ULL << 30)) {
+        uint64_t large = pciBytes - pciBytes / 4;
+        if (limitsKnown) {
+            const uint64_t accessible = rmBytes < heapBytes ? rmBytes : heapBytes;
+            if (large > accessible - accessible / 4) {
+                large = accessible - accessible / 4;
+            }
+        }
+        return large;
+    }
     uint64_t budget = pciBytes >= (1ULL << 30)     ? pciBytes / 4
                       : pciBytes >= (256ULL << 20) ? (48ULL << 20)
                                                    : (16ULL << 20);
@@ -1346,13 +1356,18 @@ static bool chargeBar1(volatile uint64_t *counter, uint64_t bytes, uint64_t limi
 }
 
 static bool validAppBar1Size(uint64_t budget, uint64_t bytes) {
+    if (budget >= (1ULL << 30)) {
+        return bytes >= 65536ULL && bytes <= (budget / 16 & ~65535ULL);
+    }
     return bytes >= 65536ULL && bytes <= (4ULL << 20) && bytes <= (budget / 128 & ~65535ULL);
 }
 
 static bool reserveBar1WcBudget(NVRMOpenAdapter *adapter, uint64_t bytes, uint32_t flags) {
     const uint64_t budget = adapter->info.bar1WcBudgetBytes;
     const bool app = (flags & NVRM_MEM_FLAG_APP_BAR1) != 0;
-    const uint64_t appLimit = budget / 8 < (64ULL << 20) ? budget / 8 : (64ULL << 20);
+    const uint64_t appLimit = budget >= (1ULL << 30)    ? budget / 2
+                              : budget / 8 < (64ULL << 20) ? budget / 8
+                                                           : (64ULL << 20);
     if (!bytes || (app && !chargeBar1(&adapter->bar1AppWcAllocatedBytes, bytes, appLimit))) {
         return false;
     }

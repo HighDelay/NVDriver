@@ -844,8 +844,9 @@ static IOAccelResourceRef resolveDeviceResourceRef(MTLIOAccelResource *res) {
     return _compressionSupported;
 }
 static bool reserveDeviceBar1(std::atomic<uint64_t> &counter, uint64_t bytes, uint64_t budget, bool app) {
-    const uint64_t limit =
-        app ? std::min<uint64_t>(budget / 32, 16ULL << 20) : std::min<uint64_t>(budget / 8, 64ULL << 20);
+    const uint64_t limit = budget >= (1ULL << 30) ? (app ? budget / 2 : budget / 4)
+                           : app                  ? std::min<uint64_t>(budget / 32, 16ULL << 20)
+                                                  : std::min<uint64_t>(budget / 8, 64ULL << 20);
     uint64_t used = counter.load(std::memory_order_relaxed);
     while (used <= limit && bytes <= limit - used) {
         if (counter.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) {
@@ -1672,8 +1673,9 @@ static bool copySurfaceRows(IOSurfaceRef surface,
     if (!_activePersistentSlab || off + size > _persistentCap) {
         size_t slabBytes = alignUp(size > (256u * 1024u) ? size : (256u * 1024u), 65536u);
         NVMTLBuffer *slab = nil;
-        const size_t maxPersistentBar1 =
-            (_bar1WcRingCap > (64ull * 1024ull * 1024ull)) ? (8u * 1024u * 1024u) : kTransientBar1SlabBytes;
+        const size_t maxPersistentBar1 = (_bar1WcRingCap >= (1ull << 30))          ? (64u * 1024u * 1024u)
+                                         : (_bar1WcRingCap > (64ull * 1024ull * 1024ull)) ? (8u * 1024u * 1024u)
+                                                                                         : kTransientBar1SlabBytes;
         if (_bar1WcRingCap > 0u && _persistentBar1Bytes + slabBytes <= maxPersistentBar1) {
             slab = [[NVMTLBuffer alloc] initBar1VramWithDevice:self length:slabBytes];
             if (slab) {
@@ -2380,10 +2382,13 @@ static bool copySurfaceRows(IOSurfaceRef surface,
 }
 
 static bool eligibleAppBar1(uint64_t length, MTLResourceOptions options, uint64_t budget) {
-    return options == (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined) &&
-           length >= 65536ULL &&
-           length <= (4ULL << 20) &&
-           length <= (budget / 128 & ~65535ULL);
+    if (options != (MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined) || length < 65536ULL) {
+        return false;
+    }
+    if (budget >= (1ULL << 30)) {
+        return length <= (budget / 16 & ~65535ULL);
+    }
+    return length <= (4ULL << 20) && length <= (budget / 128 & ~65535ULL);
 }
 
 - (nullable id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
