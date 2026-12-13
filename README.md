@@ -32,6 +32,7 @@ Supported GSP-RM NVIDIA GPU architectures:
 - `-nvrmoff` to disable `NVRMOpen`
 - `-nvrmdbg` to enable debug logging (Debug builds)
 - `-nvnomtl` to disable Metal plugin registration on `NVGeForce`
+- `nvrmbar1=max` or `nvrmbar1=<MiB>` (power of two) to resize BAR1 at boot (requires Resizable BAR and Above 4G Decoding in firmware)
 
 #### Installation
 
