@@ -17,11 +17,16 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
 
 #include "NVRMOpen/NVRMOpenService.hpp"
 #include "NVRMOpen/NVDisplayFramebuffer.hpp"
 #include "NVRMOpen/NVAGDC.hpp"
+
+static void bar1Resize(IOPCIDevice *gpu);
+static void bar1Reapply(IOPCIDevice *gpu);
+static void bar1RestoreFirmware(IOPCIDevice *gpu);
 
 namespace NVRMOpenRegistry {
 
@@ -1182,6 +1187,7 @@ bool NVRMOpen::start(IOService *provider) {
 
     uint32_t pmcBoot0 = 0;
     uint32_t pmcBoot42 = 0;
+    bar1Resize(_pciDevice);
     if (!probePciBars(&pmcBoot0, &pmcBoot42)) {
         NVRM_LOG("Failed to probe PCI BARs");
         teardown();
@@ -1366,6 +1372,7 @@ IOReturn NVRMOpen::setPowerState(unsigned long powerStateOrdinal, IOService *wha
         if (powerStateOrdinal == 0) {
             (void)NVRMOpenRegistry::suspendAdapter(_adapter);
         } else {
+            bar1Reapply(_pciDevice);
             (void)NVRMOpenRegistry::resumeAdapter(_adapter);
             if (_powerSourceService != nullptr) {
                 refreshPowerSourceFromService(_powerSourceService, true);
@@ -1379,6 +1386,9 @@ void NVRMOpen::systemWillShutdown(IOOptionBits specifier) {
     if (specifier == kIOMessageSystemWillRestart || specifier == kIOMessageSystemWillPowerOff) {
         stopDisplayClients();
         NVRMOpenRegistry::shutdownAdapter(_adapter);
+        if (_pciDevice != nullptr) {
+            bar1RestoreFirmware(_pciDevice);
+        }
     }
     super::systemWillShutdown(specifier);
 }
@@ -1461,6 +1471,515 @@ void NVRMOpen::teardownPowerSourceMonitoring() {
         _powerSourceMatchNotifier = nullptr;
     }
     OSSafeReleaseNULL(_powerSourceService);
+}
+
+static uint32_t bar1FindExtCap(IOPCIDevice *pci, uint16_t id) {
+    uint32_t off = 0x100;
+    for (int hops = 0; off >= 0x100 && off < 0x1000 && hops < 64; ++hops) {
+        const uint32_t hdr = pci->extendedConfigRead32(off);
+        if (hdr == 0 || hdr == 0xFFFFFFFFU) {
+            return 0;
+        }
+        if ((hdr & 0xFFFFU) == id) {
+            return off;
+        }
+        off = (hdr >> 20) & 0xFFCU;
+    }
+    return 0;
+}
+
+static bool bar1HostWindow(IOService *start, uint64_t *wMin, uint64_t *wMax) {
+    bool found = false;
+    *wMin = 0;
+    *wMax = 0;
+    IOService *acpi = nullptr;
+    IORegistryEntry *e = start;
+    for (int depth = 0; e && depth < 16; ++depth, e = e->getParentEntry(gIOServicePlane)) {
+        if (e->metaCast("IOACPIPlatformDevice")) {
+            acpi = static_cast<IOService *>(e);
+            break;
+        }
+    }
+    if (!acpi) {
+        return false;
+    }
+    OSObject *res = nullptr;
+    static_cast<IOACPIPlatformDevice *>(acpi)->evaluateObject("_CRS", &res);
+    OSData *data = OSDynamicCast(OSData, res);
+    if (data) {
+        const uint8_t *p = static_cast<const uint8_t *>(data->getBytesNoCopy());
+        const uint32_t n = data->getLength();
+        uint32_t i = 0;
+        auto rd64 = [&](uint32_t o) {
+            uint64_t v = 0;
+            memcpy(&v, p + o, 8);
+            return v;
+        };
+        while (i < n) {
+            const uint8_t tag = p[i];
+            if (!(tag & 0x80)) {
+                if ((tag & 0x78) == 0x78) {
+                    break;
+                }
+                i += 1 + (tag & 7);
+                continue;
+            }
+            if (i + 3 > n) {
+                break;
+            }
+            const uint32_t len = static_cast<uint32_t>(p[i + 1]) | (static_cast<uint32_t>(p[i + 2]) << 8);
+            if (i + 3 + len > n) {
+                break;
+            }
+            if (tag == 0x8A && len >= 43 && p[i + 3] == 0) {
+                const uint64_t lo = rd64(i + 14), hi = rd64(i + 22);
+                if (lo >= (1ULL << 32) && hi > lo && rd64(i + 30) == 0 && (!found || hi - lo > *wMax - *wMin)) {
+                    *wMin = lo;
+                    *wMax = hi;
+                    found = true;
+                }
+            }
+            i += 3 + len;
+        }
+    }
+    OSSafeReleaseNULL(res);
+    return found;
+}
+
+struct Bar1Move {
+    IOPCIDevice *dev;
+    uint8_t reg;
+    uint32_t memIndex;
+    uint32_t oldLo;
+    uint32_t oldHi;
+    uint32_t newLo;
+    uint32_t newHi;
+    uint64_t size;
+    uint64_t newAddr;
+};
+
+struct Bar1State {
+    IOPCIDevice *gpu;
+    IOPCIDevice *port;
+    uint32_t ctlOff;
+    uint32_t oldCtl;
+    uint32_t newCtl;
+    uint32_t oldPf[3];
+    uint32_t newPf[3];
+    IOPCIDevice *funcs[8];
+    uint32_t nfuncs;
+    Bar1Move moves[16];
+    uint32_t count;
+};
+
+static Bar1State gBar1States[kNVRMMaxAdapters] {};
+
+static inline uint32_t bar1Cfg32(IOPCIDevice *d, uint32_t off) { return d->configRead32(static_cast<UInt8>(off)); }
+static inline void bar1Cfg32W(IOPCIDevice *d, uint32_t off, uint32_t v) { d->configWrite32(static_cast<UInt8>(off), v); }
+static inline uint16_t bar1Cfg16(IOPCIDevice *d, uint32_t off) { return d->configRead16(static_cast<UInt8>(off)); }
+static inline void bar1Cfg16W(IOPCIDevice *d, uint32_t off, uint16_t v) { d->configWrite16(static_cast<UInt8>(off), v); }
+
+static Bar1State *bar1StateFor(IOPCIDevice *gpu, bool create) {
+    for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
+        if (gBar1States[i].gpu == gpu) {
+            return &gBar1States[i];
+        }
+    }
+    if (create) {
+        for (uint32_t i = 0; i < kNVRMMaxAdapters; ++i) {
+            if (!gBar1States[i].gpu) {
+                return &gBar1States[i];
+            }
+        }
+    }
+    return nullptr;
+}
+
+static bool bar1ParseArg(uint32_t *mib, bool *useMax) {
+    *mib = 0;
+    *useMax = false;
+    const char *args = PE_boot_args();
+    static const char kKey[] = "nvrmbar1=";
+    for (const char *p = args; p && *p;) {
+        while (*p == ' ') {
+            ++p;
+        }
+        const char *tok = p;
+        while (*p && *p != ' ') {
+            ++p;
+        }
+        if (static_cast<size_t>(p - tok) > sizeof(kKey) - 1 && !strncmp(tok, kKey, sizeof(kKey) - 1)) {
+            const char *v = tok + sizeof(kKey) - 1;
+            if (p - v == 3 && !strncmp(v, "max", 3)) {
+                *useMax = true;
+                return true;
+            }
+            uint32_t n = 0;
+            for (; v < p && *v >= '0' && *v <= '9' && n < 0x100000U; ++v) {
+                n = n * 10U + static_cast<uint32_t>(*v - '0');
+            }
+            *mib = (v == p) ? n : 0;
+            return *mib != 0;
+        }
+    }
+    return false;
+}
+
+static bool bar1RangeBusy(IOPCIDevice *gpu, IOPCIDevice *port, uint64_t lo, uint64_t hi) {
+    OSDictionary *match = IOService::serviceMatching("IOPCIDevice");
+    OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (!it) {
+        return true;
+    }
+    bool busy = false;
+    while (OSObject *o = it->getNextObject()) {
+        IOPCIDevice *d = OSDynamicCast(IOPCIDevice, o);
+        if (!d || d == port || d->getBusNumber() == gpu->getBusNumber()) {
+            continue;
+        }
+        for (uint32_t i = 0; i < d->getDeviceMemoryCount() && !busy; ++i) {
+            IODeviceMemory *m = d->getDeviceMemoryWithIndex(i);
+            if (m && m->getLength()) {
+                const uint64_t a = m->getPhysicalAddress(), e = a + m->getLength() - 1;
+                busy = a <= hi && e >= lo;
+            }
+        }
+        if (!busy && (d->configRead8(static_cast<UInt8>(0x0E)) & 0x7F) == 1) {
+            const uint32_t pf = bar1Cfg32(d, 0x24);
+            if ((pf & 0xF) == 1) {
+                const uint64_t b = (static_cast<uint64_t>(bar1Cfg32(d, 0x28)) << 32) | ((pf & 0xFFF0U) << 16);
+                const uint64_t e = (static_cast<uint64_t>(bar1Cfg32(d, 0x2C)) << 32) | (pf & 0xFFF00000U) | 0xFFFFFU;
+                busy = b <= e && b <= hi && e >= lo;
+            }
+        }
+        if (busy) {
+            NVRM_LOG("BAR1: 0x%llx-0x%llx is used by %02x:%02x.%x", lo, hi, d->getBusNumber(), d->getDeviceNumber(),
+                     d->getFunctionNumber());
+            break;
+        }
+    }
+    it->release();
+    return busy;
+}
+
+static bool bar1ReplaceMemory(IOPCIDevice *dev, const Bar1Move *moves, uint32_t count) {
+    OSArray *old = dev->getDeviceMemory();
+    if (!old) {
+        return false;
+    }
+    OSArray *arr = OSArray::withArray(old);
+    if (!arr) {
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < count && ok; ++i) {
+        if (moves[i].dev != dev) {
+            continue;
+        }
+        IODeviceMemory *prev = dev->getDeviceMemoryWithIndex(moves[i].memIndex);
+        IODeviceMemory *mem = IODeviceMemory::withRange(moves[i].newAddr, static_cast<IOByteCount>(moves[i].size));
+        if (!prev || !mem) {
+            OSSafeReleaseNULL(mem);
+            ok = false;
+            break;
+        }
+        mem->setTag(prev->getTag());
+        arr->replaceObject(moves[i].memIndex, mem);
+        mem->release();
+    }
+    if (ok) {
+        dev->setDeviceMemory(arr);
+    }
+    arr->release();
+    return ok;
+}
+
+static bool bar1Matches(const Bar1State &s, bool wantNew) {
+    if (s.gpu->extendedConfigRead32(s.ctlOff) != (wantNew ? s.newCtl : s.oldCtl)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < s.count; ++i) {
+        const Bar1Move &m = s.moves[i];
+        if ((bar1Cfg32(m.dev, m.reg) & ~0xFU) != ((wantNew ? m.newLo : m.oldLo) & ~0xFU) ||
+            bar1Cfg32(m.dev, m.reg + 4U) != (wantNew ? m.newHi : m.oldHi)) {
+            return false;
+        }
+    }
+    const uint32_t *pf = wantNew ? s.newPf : s.oldPf;
+    return (bar1Cfg32(s.port, 0x24) & 0xFFF0FFF0U) == (pf[0] & 0xFFF0FFF0U) && bar1Cfg32(s.port, 0x28) == pf[1] &&
+           bar1Cfg32(s.port, 0x2C) == pf[2];
+}
+
+static bool bar1Program(const Bar1State &s, bool wantNew, bool leaveDecodeOff) {
+    uint16_t cmd[8] {};
+    for (uint32_t i = 0; i < s.nfuncs; ++i) {
+        cmd[i] = bar1Cfg16(s.funcs[i], 0x04);
+        bar1Cfg16W(s.funcs[i], 0x04, static_cast<uint16_t>(cmd[i] & ~2U));
+    }
+    s.gpu->extendedConfigWrite32(s.ctlOff, wantNew ? s.newCtl : s.oldCtl);
+    for (uint32_t i = 0; i < s.count; ++i) {
+        const Bar1Move &m = s.moves[i];
+        bar1Cfg32W(m.dev, m.reg, wantNew ? m.newLo : m.oldLo);
+        bar1Cfg32W(m.dev, m.reg + 4U, wantNew ? m.newHi : m.oldHi);
+    }
+    const uint32_t *pf = wantNew ? s.newPf : s.oldPf;
+    bar1Cfg32W(s.port, 0x24, 0x0000FFF0U);
+    bar1Cfg32W(s.port, 0x28, pf[1]);
+    bar1Cfg32W(s.port, 0x2C, pf[2]);
+    bar1Cfg32W(s.port, 0x24, pf[0]);
+    const bool ok = bar1Matches(s, wantNew);
+    for (uint32_t i = 0; i < s.nfuncs; ++i) {
+        bar1Cfg16W(s.funcs[i], 0x04, leaveDecodeOff ? static_cast<uint16_t>(cmd[i] & ~6U) : cmd[i]);
+    }
+    return ok;
+}
+
+static void bar1Resize(IOPCIDevice *gpu) {
+    uint32_t mib = 0;
+    bool useMax = false;
+    if (!bar1ParseArg(&mib, &useMax)) {
+        return;
+    }
+    if (!useMax && (mib & (mib - 1))) {
+        NVRM_LOG("BAR1: nvrmbar1=%u is not a power of two", mib);
+        return;
+    }
+    Bar1State s {};
+    s.gpu = gpu;
+    const uint32_t rebar = bar1FindExtCap(gpu, 0x15);
+    uint32_t capReg = 0;
+    if (rebar) {
+        const uint32_t nbars = (gpu->extendedConfigRead32(rebar + 8) >> 5) & 7U;
+        for (uint32_t i = 0; i < nbars && i < 6; ++i) {
+            if ((gpu->extendedConfigRead32(rebar + 8 + 8 * i) & 7U) == 1) {
+                s.ctlOff = rebar + 8 + 8 * i;
+                capReg = gpu->extendedConfigRead32(rebar + 4 + 8 * i);
+            }
+        }
+    }
+    if (!s.ctlOff) {
+        NVRM_LOG("BAR1: no Resizable BAR entry for BAR1");
+        return;
+    }
+    s.oldCtl = gpu->extendedConfigRead32(s.ctlOff);
+    const uint32_t curK = (s.oldCtl >> 8) & 0x3F;
+    const uint32_t sizes = (capReg >> 4) & 0xFFFFFU;
+    uint32_t k = 0;
+    if (useMax) {
+        for (uint32_t b = 13; b > curK; --b) {
+            if (sizes & (1U << b)) {
+                k = b;
+                break;
+            }
+        }
+    } else {
+        k = static_cast<uint32_t>(__builtin_ctz(mib));
+    }
+    if (k <= curK || k > 19 || !(sizes & (1U << k))) {
+        NVRM_LOG("BAR1: nothing to do (current %llu MiB, supported sizes 0x%x)", 1ULL << curK, sizes);
+        return;
+    }
+    const uint64_t newSize = 1ULL << (20 + k);
+    s.newCtl = (s.oldCtl & ~0x3F00U) | (k << 8);
+    if ((bar1Cfg32(gpu, 0x14) & 7U) != 4U) {
+        NVRM_LOG("BAR1: BAR1 is not a 64-bit memory BAR");
+        return;
+    }
+
+    IORegistryEntry *bridge = gpu->getParentEntry(gIOServicePlane);
+    s.port = bridge ? OSDynamicCast(IOPCIDevice, bridge->getParentEntry(gIOServicePlane)) : nullptr;
+    UInt8 pcie = 0;
+    if (!s.port || !s.port->findPCICapability(static_cast<UInt8>(kIOPCICapabilityIDPCIExpress), &pcie) || !pcie ||
+        ((bar1Cfg16(s.port, pcie + 2) >> 4) & 0xFU) != 4U) {
+        NVRM_LOG("BAR1: parent is not a PCIe root port");
+        return;
+    }
+    const uint32_t buses = bar1Cfg32(s.port, 0x18);
+    if (((buses >> 8) & 0xFFU) != gpu->getBusNumber() || ((buses >> 16) & 0xFFU) != gpu->getBusNumber()) {
+        NVRM_LOG("BAR1: root port buses 0x%08x are shared", buses);
+        return;
+    }
+    s.oldPf[0] = bar1Cfg32(s.port, 0x24);
+    s.oldPf[1] = bar1Cfg32(s.port, 0x28);
+    s.oldPf[2] = bar1Cfg32(s.port, 0x2C);
+    if ((s.oldPf[0] & 0xFU) != 1U) {
+        NVRM_LOG("BAR1: root port prefetchable window is not 64-bit");
+        return;
+    }
+    const uint64_t oldPfBase = (static_cast<uint64_t>(s.oldPf[1]) << 32) | ((s.oldPf[0] & 0xFFF0U) << 16);
+    const uint64_t oldPfLimit = (static_cast<uint64_t>(s.oldPf[2]) << 32) | (s.oldPf[0] & 0xFFF00000U) | 0xFFFFFU;
+
+    uint64_t wMin = 0, wMax = 0;
+    if (!bar1HostWindow(gpu, &wMin, &wMax)) {
+        NVRM_LOG("BAR1: host bridge has no 64-bit window");
+        return;
+    }
+    uint32_t a = 0x80000008U, b = 0, c = 0, d = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    const uint32_t physBits = (a & 0xFFU) ? (a & 0xFFU) : 36U;
+    if (physBits < 64 && wMax > (1ULL << physBits) - 1) {
+        wMax = (1ULL << physBits) - 1;
+    }
+
+    OSIterator *it = bridge->getChildIterator(gIOServicePlane);
+    if (it) {
+        while (OSObject *o = it->getNextObject()) {
+            IOPCIDevice *f = OSDynamicCast(IOPCIDevice, o);
+            if (!f || s.nfuncs >= 8) {
+                continue;
+            }
+            s.funcs[s.nfuncs++] = f;
+            for (uint32_t reg = 0x10; reg <= 0x20 && s.count < 16; reg += 4) {
+                const uint32_t lo = bar1Cfg32(f, reg);
+                if ((lo & 7U) != 4U) {
+                    continue;
+                }
+                const uint32_t hi = bar1Cfg32(f, reg + 4);
+                const uint64_t addr = (static_cast<uint64_t>(hi) << 32) | (lo & ~0xFU);
+                reg += 4;
+                if (addr < oldPfBase || addr > oldPfLimit) {
+                    continue;
+                }
+                Bar1Move &m = s.moves[s.count];
+                m = {};
+                m.dev = f;
+                m.reg = static_cast<uint8_t>(reg - 4);
+                m.oldLo = lo;
+                m.oldHi = hi;
+                m.memIndex = UINT32_MAX;
+                for (uint32_t i = 0; i < f->getDeviceMemoryCount(); ++i) {
+                    IODeviceMemory *mem = f->getDeviceMemoryWithIndex(i);
+                    if (mem && mem->getPhysicalAddress() == addr) {
+                        m.memIndex = i;
+                        m.size = mem->getLength();
+                    }
+                }
+                if (f == gpu && m.reg == 0x14) {
+                    m.size = newSize;
+                }
+                if (m.memIndex != UINT32_MAX && m.size && !(m.size & (m.size - 1))) {
+                    ++s.count;
+                }
+            }
+        }
+        it->release();
+    }
+    bool haveBar1 = false;
+    for (uint32_t i = 0; i < s.count; ++i) {
+        haveBar1 |= s.moves[i].dev == gpu && s.moves[i].reg == 0x14;
+    }
+    if (!haveBar1) {
+        NVRM_LOG("BAR1: BAR1 is outside the root port window");
+        return;
+    }
+    for (uint32_t i = 1; i < s.count; ++i) {
+        for (uint32_t j = i; j > 0 && s.moves[j].size > s.moves[j - 1].size; --j) {
+            Bar1Move t = s.moves[j];
+            s.moves[j] = s.moves[j - 1];
+            s.moves[j - 1] = t;
+        }
+    }
+    uint64_t span = 0;
+    for (uint32_t i = 0; i < s.count; ++i) {
+        span = (span + s.moves[i].size - 1) & ~(s.moves[i].size - 1);
+        s.moves[i].newAddr = span;
+        span += s.moves[i].size;
+    }
+    span = (span + 0xFFFFFULL) & ~0xFFFFFULL;
+    const uint64_t align = s.moves[0].size;
+    if (wMax - wMin + 1 < span) {
+        NVRM_LOG("BAR1: host window 0x%llx-0x%llx is too small", wMin, wMax);
+        return;
+    }
+    uint64_t base = ((wMax + 1 - span) / align) * align;
+    bool placed = false;
+    for (int tries = 0; tries < 16 && base >= wMin; ++tries) {
+        if (!bar1RangeBusy(gpu, s.port, base, base + span - 1)) {
+            placed = true;
+            break;
+        }
+        if (base < align) {
+            break;
+        }
+        base -= align;
+    }
+    if (!placed) {
+        NVRM_LOG("BAR1: no free range in host window 0x%llx-0x%llx", wMin, wMax);
+        return;
+    }
+    uint64_t oldBar1 = 0, newBar1 = 0;
+    for (uint32_t i = 0; i < s.count; ++i) {
+        Bar1Move &m = s.moves[i];
+        m.newAddr += base;
+        m.newLo = static_cast<uint32_t>(m.newAddr & 0xFFFFFFF0U) | (m.oldLo & 0xFU);
+        m.newHi = static_cast<uint32_t>(m.newAddr >> 32);
+        if (m.dev == gpu && m.reg == 0x14) {
+            oldBar1 = (static_cast<uint64_t>(m.oldHi) << 32) | (m.oldLo & ~0xFU);
+            newBar1 = m.newAddr;
+        }
+    }
+    const uint64_t pfLimit = base + span - 1;
+    s.newPf[0] = static_cast<uint32_t>((base >> 16) & 0xFFF0U) | static_cast<uint32_t>(pfLimit & 0xFFF00000U) |
+                 (s.oldPf[0] & 0x000F000FU);
+    s.newPf[1] = static_cast<uint32_t>(base >> 32);
+    s.newPf[2] = static_cast<uint32_t>(pfLimit >> 32);
+
+    IOPlatformExpert *pe = IOService::getPlatform();
+    PE_Video con {};
+    const uint64_t oldBar1Size = 1ULL << (20 + curK);
+    const bool conInBar1 = pe && pe->getConsoleInfo(&con) == kIOReturnSuccess && con.v_baseAddr >= oldBar1 &&
+                           con.v_baseAddr < oldBar1 + oldBar1Size;
+    if (conInBar1) {
+        pe->setConsoleInfo(nullptr, kPEDisableScreen);
+    }
+    const bool ok = bar1Program(s, true, false);
+    if (!ok) {
+        bar1Program(s, false, false);
+        if (conInBar1) {
+            pe->setConsoleInfo(&con, kPEEnableScreen);
+        }
+        NVRM_LOG("BAR1: readback mismatch, firmware layout restored");
+        return;
+    }
+    for (uint32_t i = 0; i < s.nfuncs; ++i) {
+        if (!bar1ReplaceMemory(s.funcs[i], s.moves, s.count)) {
+            NVRM_LOG("BAR1: device memory update failed for function %u", s.funcs[i]->getFunctionNumber());
+        }
+    }
+    if (conInBar1) {
+        con.v_baseAddr = newBar1 + (con.v_baseAddr - oldBar1);
+        pe->setConsoleInfo(&con, kPEBaseAddressChange);
+        pe->setConsoleInfo(&con, kPEEnableScreen);
+    }
+    if (Bar1State *slot = bar1StateFor(gpu, true)) {
+        *slot = s;
+    }
+    gpu->setProperty("NVRMBar1SizeMiB", newSize >> 20, 32);
+    NVRM_LOG("BAR1: %llu MiB -> %llu MiB at 0x%llx, root port window 0x%llx-0x%llx", oldBar1Size >> 20, newSize >> 20,
+             newBar1, base, pfLimit);
+}
+
+static void bar1Reapply(IOPCIDevice *gpu) {
+    const Bar1State *s = bar1StateFor(gpu, false);
+    if (!s || bar1Matches(*s, true)) {
+        return;
+    }
+    const bool ok = bar1Program(*s, true, false);
+    NVRM_LOG("BAR1: layout reapplied after power change (%s)", ok ? "ok" : "readback mismatch");
+}
+
+static void bar1RestoreFirmware(IOPCIDevice *gpu) {
+    Bar1State *s = bar1StateFor(gpu, false);
+    if (!s) {
+        return;
+    }
+    IOPlatformExpert *pe = IOService::getPlatform();
+    if (pe) {
+        pe->setConsoleInfo(nullptr, kPEDisableScreen);
+    }
+    bar1Program(*s, false, true);
+    s->gpu = nullptr;
 }
 
 bool NVRMOpen::probePciBars(uint32_t *outPmcBoot0, uint32_t *outPmcBoot42) {
