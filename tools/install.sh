@@ -6,14 +6,22 @@ GPU=/Library/GPUBundles
 SANDBOXED_GPU=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library
 KEXTS=(NVRMOpen.kext NVGeForce.kext)
 BUNDLES=(NVMTLDriver.bundle NVVADriver.bundle)
+HEVC=AMDRadeonVADriver2.bundle
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 die() { echo "error: $*" >&2; exit 1; }
-remove_bundles() { for b in "${BUNDLES[@]}"; do rm -rf "$GPU/$b" "$SANDBOXED_GPU/$b"; done; }
+remove_bundles() { for b in "${BUNDLES[@]}"; do rm -rf "$GPU/$b" "$SANDBOXED_GPU/$b"; done; rm -rf "$GPU/$HEVC"; }
 place_bundle() {
   local b=$1 src=$2 dst=$SANDBOXED_GPU/$1
   mkdir -p "$GPU"; ditto "$src" "$dst"; ln -s "$dst" "$GPU/$b"
   chown -R root:wheel "$dst"; chmod -R 755 "$dst"; xattr -cr "$dst"
+}
+place_hevc_alias() {
+  mkdir -p "$GPU/$HEVC/Contents/MacOS"
+  ln -s ../../../NVVADriver.bundle/Contents/MacOS/NVVADriver "$GPU/$HEVC/Contents/MacOS/AMDRadeonVADriver2"
+  chown -hR root:wheel "$GPU/$HEVC"; chmod 755 "$GPU/$HEVC" "$GPU/$HEVC/Contents" "$GPU/$HEVC/Contents/MacOS"
+  [ "$GPU/$HEVC/Contents/MacOS/AMDRadeonVADriver2" -ef "$GPU/NVVADriver.bundle/Contents/MacOS/NVVADriver" ] ||
+    die "$GPU/$HEVC does not resolve to NVVADriver"
 }
 AUXKC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 create_aux() {
@@ -61,6 +69,7 @@ install)
   mkdir -p "$BK"
   for k in "${KEXTS[@]}"; do [ -d "$EXT/$k" ] && ditto "$EXT/$k" "$BK/$k"; done
   for b in "${BUNDLES[@]}"; do [ -d "$GPU/$b" ] && ditto "$(cd "$GPU/$b" && pwd -P)" "$BK/$b"; done
+  [ -d "$GPU/$HEVC" ] && ditto "$GPU/$HEVC" "$BK/$HEVC"
   echo "backup of any previous install: $BK"
 
   rm -rf "$EXT/NVRMOpen.kext" "$EXT/NVGeForce.kext"
@@ -71,6 +80,7 @@ install)
     chown -R root:wheel "$p"; chmod -R 755 "$p"; xattr -cr "$p"
   done
   for b in "${BUNDLES[@]}"; do place_bundle "$b" "$DIST/$b"; done
+  if [ -d "$DIST/$HEVC" ]; then place_hevc_alias; fi
 
   load_kexts
   echo "installed. Reboot to finish."
@@ -89,6 +99,7 @@ restore)
   remove_bundles
   for k in "${KEXTS[@]}"; do [ -d "$BK/$k" ] && ditto "$BK/$k" "$EXT/$k"; done
   for b in "${BUNDLES[@]}"; do [ -d "$BK/$b" ] && place_bundle "$b" "$BK/$b"; done
+  if [ -d "$BK/$HEVC" ] && [ -d "$GPU/NVVADriver.bundle" ]; then place_hevc_alias; fi
   chown -R root:wheel "$EXT"/NVRMOpen.kext "$EXT"/NVGeForce.kext 2>/dev/null || true
   if [ -d "$EXT/NVRMOpen.kext" ]; then load_kexts; else create_aux || die "could not rebuild the auxiliary kernel collection"; fi
   echo "restored from $BK. Reboot to finish."
